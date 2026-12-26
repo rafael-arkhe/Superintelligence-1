@@ -5,7 +5,7 @@ import time
 import torch
 import torch.nn.functional as F
 from datasets import load_dataset
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from data import Source, stream_source
 from model import Model
@@ -711,7 +711,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     rl_cfg = Config(**{k: (False if k == "use_mtp" else v) for k, v in vars(cfg).items()})
     ckpt_payload = None
     if checkpoint and os.path.exists(checkpoint):
-        ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False)
+        ckpt_payload = load_payload(checkpoint, map_location=device)
         raw_state = ckpt_payload["model"] if (isinstance(ckpt_payload, dict) and "model" in ckpt_payload) else ckpt_payload
         if isinstance(raw_state, dict) and not any(k.startswith("final_attn_res.") for k in _strip_compile_prefix(raw_state)):
             rl_cfg.attn_res_blocks = 0

@@ -7,7 +7,7 @@ import shutil
 import time
 import torch
 
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from export import _strip_compile_prefix
 from grpo import (
@@ -28,9 +28,15 @@ from train import _lr_multiplier, build_adamw
 def _sync_drive(path: str, drive_dir: str | None) -> None:
     if not drive_dir or not os.path.exists(drive_dir) or not os.path.exists(path):
         return
-    dst = os.path.join(drive_dir, path)
+    rel = path.lstrip(os.sep) if os.path.isabs(path) else path
+    dst = os.path.join(drive_dir, rel)
+    if os.path.abspath(dst) == os.path.abspath(path):
+        return
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copy2(path, dst)
+    if os.path.isdir(path):
+        shutil.copytree(path, dst, dirs_exist_ok=True)
+    else:
+        shutil.copy2(path, dst)
     print(f"[drive] synced {path}", flush=True)
 
 
@@ -112,7 +118,7 @@ def train_grpo_r2(
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
 
-    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    payload = load_payload(load_path, map_location=device) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = _strip_compile_prefix(payload["model"] if isinstance(payload, dict) and "model" in payload else payload)
         ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None
@@ -328,7 +334,7 @@ def run_grpo_r2(
 ) -> str:
     cfg = Config()
     if out_dir is not None:
-        cfg.grpo_r2_output = os.path.join(out_dir, "latest.pt")
+        cfg.grpo_r2_output = os.path.join(out_dir, "latest")
     if steps is not None:
         cfg.grpo_r2_steps = steps
     if lr is not None:

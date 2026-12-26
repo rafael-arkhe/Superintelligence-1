@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from datasets import load_dataset
 
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from export import _strip_compile_prefix
 from model import Model
@@ -451,7 +451,7 @@ def train_polish(
 
     start_step = 0
     best_metric = status.get("best_metric") if isinstance(status.get("best_metric"), (int, float)) else None
-    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    payload = load_payload(load_path, map_location=device) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
         clean_state = _strip_compile_prefix(state)
@@ -632,7 +632,7 @@ def run_polish(
 ) -> str:
     cfg = Config()
     if out_dir is not None:
-        cfg.polish_output = os.path.join(out_dir, "latest.pt")
+        cfg.polish_output = os.path.join(out_dir, "latest")
     if steps is not None:
         cfg.polish_steps = steps
     if lr is not None:
