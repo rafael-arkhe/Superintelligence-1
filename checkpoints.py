@@ -49,6 +49,35 @@ def save_payload(path: str, payload: dict) -> None:
     os.replace(tmp_path, path)
 
 
+def _validate_state_dict(state: object, *, label: str) -> None:
+    if not isinstance(state, dict) or not state:
+        raise ValueError(f"Invalid checkpoint: expected non-empty tensor dict for {label}")
+    for key, value in state.items():
+        if not isinstance(key, str) or not isinstance(value, torch.Tensor):
+            raise ValueError(
+                f"Invalid checkpoint: expected str -> Tensor entries in {label}, "
+                f"got {type(key).__name__} -> {type(value).__name__}"
+            )
+
+
+def load_payload(path: str, map_location: str | torch.device | None = "cpu") -> dict:
+    payload = torch.load(path, map_location=map_location, weights_only=True)
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError(
+            f"Invalid checkpoint payload in {path!r}: expected non-empty dict, got {type(payload).__name__}"
+        )
+    if "model" in payload:
+        _validate_state_dict(payload["model"], label="payload['model']")
+        if payload.get("config") is not None and not isinstance(payload["config"], dict):
+            raise ValueError(
+                f"Invalid checkpoint payload in {path!r}: expected dict for payload['config'], "
+                f"got {type(payload['config']).__name__}"
+            )
+    else:
+        _validate_state_dict(payload, label="raw state_dict")
+    return payload
+
+
 def read_status(cfg, stage: str) -> dict:
     _, _, status_path = stage_paths(cfg, stage)
     if not os.path.exists(status_path):
