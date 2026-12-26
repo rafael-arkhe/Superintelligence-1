@@ -28,9 +28,15 @@ from train import _lr_multiplier, build_adamw
 def _sync_drive(path: str, drive_dir: str | None) -> None:
     if not drive_dir or not os.path.exists(drive_dir) or not os.path.exists(path):
         return
-    dst = os.path.join(drive_dir, path)
+    rel = path.lstrip(os.sep) if os.path.isabs(path) else path
+    dst = os.path.join(drive_dir, rel)
+    if os.path.abspath(dst) == os.path.abspath(path):
+        return
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    shutil.copy2(path, dst)
+    if os.path.isdir(path):
+        shutil.copytree(path, dst, dirs_exist_ok=True)
+    else:
+        shutil.copy2(path, dst)
     print(f"[drive] synced {path}", flush=True)
 
 
@@ -328,7 +334,7 @@ def run_grpo_r2(
 ) -> str:
     cfg = Config()
     if out_dir is not None:
-        cfg.grpo_r2_output = os.path.join(out_dir, "latest.pt")
+        cfg.grpo_r2_output = os.path.join(out_dir, "latest")
     if steps is not None:
         cfg.grpo_r2_steps = steps
     if lr is not None:

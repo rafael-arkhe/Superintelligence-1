@@ -1,23 +1,59 @@
 import ast
+import importlib.util
+import json
 import os
+import pathlib
 import pickle
 import sys
 import types
-from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
+from safetensors.torch import load_file as safetensors_load_file
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import checkpoints
-import export
 from config import Config
+from model import Model
 
 
-class _MaliciousPayload:
+def _ensure_datasets_importable() -> None:
+    """Allow importing training modules in minimal environments lacking optional `datasets`/`huggingface_hub`."""
+    if "datasets" not in sys.modules and importlib.util.find_spec("datasets") is None:
+        stub = types.ModuleType("datasets")
+        stub.__path__ = []  # type: ignore[attr-defined]
+        stub.load_dataset = None  # type: ignore[attr-defined]
+        stub.load_dataset_builder = None  # type: ignore[attr-defined]
+        exc_mod = types.ModuleType("datasets.exceptions")
+        exc_mod.DatasetNotFoundError = type("DatasetNotFoundError", (Exception,), {})  # type: ignore[attr-defined]
+        sys.modules["datasets"] = stub
+        sys.modules["datasets.exceptions"] = exc_mod
+    if "huggingface_hub" not in sys.modules and importlib.util.find_spec("huggingface_hub") is None:
+        hub_stub = types.ModuleType("huggingface_hub")
+        hub_stub.__path__ = []  # type: ignore[attr-defined]
+        hub_errors = types.ModuleType("huggingface_hub.errors")
+        for err_name in (
+            "BadRequestError",
+            "EntryNotFoundError",
+            "GatedRepoError",
+            "HfHubHTTPError",
+            "RepositoryNotFoundError",
+            "RevisionNotFoundError",
+        ):
+            setattr(hub_errors, err_name, type(err_name, (Exception,), {}))
+        sys.modules["huggingface_hub"] = hub_stub
+        sys.modules["huggingface_hub.errors"] = hub_errors
+    if "transformers" not in sys.modules and importlib.util.find_spec("transformers") is None:
+        tr_stub = types.ModuleType("transformers")
+        tr_stub.AutoTokenizer = None  # type: ignore[attr-defined]
+        sys.modules["transformers"] = tr_stub
+
+
+class _MaliciousSideEffectPayload:
     """Pickle gadget that creates a marker directory via os.mkdir if unsafely unpickled."""
 
     def __init__(self, marker_path: str) -> None:
@@ -27,155 +63,260 @@ class _MaliciousPayload:
         return (os.mkdir, (self.marker_path,))
 
 
-def _import_train():
-    """Import train module even in minimal environments without optional datasets package."""
-    try:
-        import train
-
-        return train
-    except ModuleNotFoundError as exc:
-        if exc.name not in {"datasets", "huggingface_hub"}:
-            raise
-        stub_data = types.ModuleType("data")
-        stub_data.build_eval_loader = None  # type: ignore[attr-defined]
-        stub_data.build_loader = None  # type: ignore[attr-defined]
-        stub_data.dropped_sources = None  # type: ignore[attr-defined]
-        prev_data = sys.modules.get("data")
-        sys.modules["data"] = stub_data
-        try:
-            import train
-
-            return train
-        finally:
-            if prev_data is None:
-                sys.modules.pop("data", None)
-            else:
-                sys.modules["data"] = prev_data
+def _tiny_cfg(**overrides: Any) -> Config:
+    params: dict[str, Any] = {
+        "vocab_size": 64,
+        "d_model": 32,
+        "n_layers": 2,
+        "n_heads": 4,
+        "n_kv_heads": 2,
+        "d_ff": 64,
+        "max_seq_len": 32,
+        "sliding_window": 16,
+        "global_attention_every": 2,
+        "attn_res_blocks": 2,
+        "tie_embeddings": True,
+        "compile_model": False,
+        "micro_batch_size": 2,
+        "grad_accum_steps": 1,
+    }
+    params.update(overrides)
+    return Config(**params)
 
 
-class _TinyDummyModel(torch.nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.tok_emb = torch.nn.Embedding(16, 8)
-        self.lm_head = torch.nn.Linear(8, 16, bias=False)
-        self.lm_head.weight = self.tok_emb.weight
-        self.mtp = None
-        self.cfg = types.SimpleNamespace(tie_embeddings=True)
+def _write_fake_pickle_file(path: pathlib.Path) -> pathlib.Path:
+    class _ExploitPayload:
+        def __reduce__(self):
+            return (RuntimeError, ("pickle_rce_executed",))
+
+    path.write_bytes(pickle.dumps({"model": {}, "exploit": _ExploitPayload()}))
+    return path
 
 
-def test_load_payload_accepts_valid_checkpoint_and_raw_state_dict(tmp_path: Path) -> None:
-    model = _TinyDummyModel()
-    cfg = Config(vocab_size=16, d_model=8, n_layers=1, n_heads=2, n_kv_heads=1, d_ff=16, max_seq_len=32)
+def test_v2_checkpoint_contract_roundtrip_and_strict_json(tmp_path: pathlib.Path) -> None:
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+    ref_model = Model(cfg)
+    ref_model.load_state_dict(model.state_dict())
 
-    ckpt_path = tmp_path / "valid.pt"
-    payload = checkpoints.build_payload(cfg, "pretrain", 42, model, complete=True, metrics={"loss": 1.25})
-    checkpoints.save_payload(str(ckpt_path), payload)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.95))
+    x = torch.randint(0, cfg.vocab_size, (2, 8))
+    logits = model(x)
+    loss = logits.float().pow(2).mean()
+    loss.backward()
+    opt.step()
 
-    loaded = checkpoints.load_payload(str(ckpt_path), map_location="cpu")
-    assert loaded["stage"] == "pretrain"
-    assert loaded["step"] == 42
-    assert loaded["complete"] is True
-    assert torch.equal(loaded["model"]["tok_emb.weight"], model.tok_emb.weight)
+    rng_state = torch.get_rng_state()
+    ckpt_dir = tmp_path / "pretrain" / "latest"
+    payload = checkpoints.build_payload(
+        cfg,
+        "pretrain",
+        step=7,
+        model=model,
+        complete=True,
+        metrics={"loss": 1.25},
+        tokens_seen=128,
+        optimizer=opt.state_dict(),
+        ref_model=ref_model.state_dict(),
+        rng_torch=rng_state,
+    )
+    checkpoints.save_payload(str(ckpt_dir), payload)
 
-    raw_path = tmp_path / "raw_state.pt"
-    checkpoints.save_payload(str(raw_path), model.state_dict())
-    loaded_raw = checkpoints.load_payload(str(raw_path), map_location="cpu")
-    assert torch.equal(loaded_raw["tok_emb.weight"], model.tok_emb.weight)
+    assert ckpt_dir.is_dir()
+    assert (ckpt_dir / "model.safetensors").is_file()
+    assert (ckpt_dir / "optimizer.safetensors").is_file()
+    assert (ckpt_dir / "metadata.json").is_file()
+    assert checkpoints.is_checkpoint_dir(str(ckpt_dir))
+
+    meta = json.loads((ckpt_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["format"] == "reasoning-lm-checkpoint-v2"
+    assert meta["stage"] == "pretrain"
+    assert meta["step"] == 7
+    assert meta["complete"] is True
+    assert "lm_head.weight" in meta["shared_tensors"]
+
+    raw_model_tensors = safetensors_load_file(str(ckpt_dir / "model.safetensors"), device="cpu")
+    assert "tok_emb.weight" in raw_model_tensors
+    assert "lm_head.weight" not in raw_model_tensors
+
+    loaded = checkpoints.load_payload(str(ckpt_dir), map_location="cpu")
+    assert loaded["format"] == "reasoning-lm-checkpoint-v2"
+    assert loaded["step"] == 7
+    assert loaded["tokens_seen"] == 128
+    assert torch.equal(loaded["rng_torch"], rng_state)
+
+    reloaded_model = Model(cfg)
+    reloaded_model.load_state_dict(loaded["model"], strict=True)
+    for key, orig_tensor in model.state_dict().items():
+        assert torch.equal(reloaded_model.state_dict()[key], orig_tensor)
+
+    reloaded_opt = torch.optim.AdamW(reloaded_model.parameters(), lr=1e-3, betas=(0.9, 0.95))
+    reloaded_opt.load_state_dict(loaded["optimizer"])
+    assert reloaded_opt.param_groups[0]["betas"] == (0.9, 0.95)
 
 
-def test_load_payload_rejects_invalid_structure(tmp_path: Path) -> None:
-    non_dict_path = tmp_path / "non_dict.pt"
-    torch.save([1, 2, 3], non_dict_path)
-    with pytest.raises(ValueError, match="non-empty dict"):
-        checkpoints.load_payload(str(non_dict_path), map_location="cpu")
+def test_metadata_allow_nan_false_enforced_on_save_and_load(tmp_path: pathlib.Path) -> None:
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+    ckpt_dir = tmp_path / "nan_ckpt"
 
-    empty_dict_path = tmp_path / "empty.pt"
-    torch.save({}, empty_dict_path)
-    with pytest.raises(ValueError, match="non-empty dict"):
-        checkpoints.load_payload(str(empty_dict_path), map_location="cpu")
+    bad_payload = checkpoints.build_payload(
+        cfg,
+        "pretrain",
+        step=1,
+        model=model,
+        metrics={"loss": float("nan")},
+    )
+    with pytest.raises((checkpoints.CheckpointFormatError, ValueError)):
+        checkpoints.save_payload(str(ckpt_dir), bad_payload)
+    assert not ckpt_dir.exists()
 
-    bad_model_path = tmp_path / "bad_model.pt"
-    torch.save({"model": {"layer": "not-a-tensor"}}, bad_model_path)
-    with pytest.raises(ValueError, match="str -> Tensor"):
-        checkpoints.load_payload(str(bad_model_path), map_location="cpu")
+    good_payload = checkpoints.build_payload(cfg, "pretrain", step=1, model=model, metrics={"loss": 1.0})
+    checkpoints.save_payload(str(ckpt_dir), good_payload)
 
-    bad_config_path = tmp_path / "bad_config.pt"
-    torch.save({"model": {"w": torch.zeros(2)}, "config": "not-a-dict"}, bad_config_path)
-    with pytest.raises(ValueError, match="payload\\['config'\\]"):
-        checkpoints.load_payload(str(bad_config_path), map_location="cpu")
+    meta_path = ckpt_dir / "metadata.json"
+    tampered = meta_path.read_text(encoding="utf-8").replace("1.0", "NaN")
+    meta_path.write_text(tampered, encoding="utf-8")
+
+    with pytest.raises(checkpoints.CheckpointFormatError):
+        checkpoints.load_payload(str(ckpt_dir), map_location="cpu")
 
 
-def test_malicious_pickle_checkpoint_rejected_fail_closed(tmp_path: Path) -> None:
+def test_save_payload_rejects_pt_and_pickle_paths(tmp_path: pathlib.Path) -> None:
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+    payload = checkpoints.build_payload(cfg, "pretrain", step=1, model=model)
+    for bad_name in ("latest.pt", "best.pth", "weights.pkl", "pytorch_model.bin"):
+        with pytest.raises(checkpoints.CheckpointFormatError):
+            checkpoints.save_payload(str(tmp_path / bad_name), payload)
+
+
+def test_export_and_resume_reject_pickle_files(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Consumer test that MUST fail if pickle rejection or safetensors migration is removed."""
+    _ensure_datasets_importable()
+    import export
+    import grpo
+    import grpo_r2
+    import polish
+    import sft
+    import train
+
+    pickle_ckpt = _write_fake_pickle_file(tmp_path / "malicious.pt")
+    zip_pickle_ckpt = tmp_path / "legacy_torch.pt"
+    torch.save({"model": {"w": torch.zeros(2)}, "step": 1}, zip_pickle_ckpt)
+
+    def _forbid_torch_load(*args, **kwargs):
+        raise AssertionError("torch.load must never be called when loading checkpoints")
+
+    monkeypatch.setattr(torch, "load", _forbid_torch_load)
+
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+    muon, adam = train.build_optimizers(model, cfg)
+    dummy_tok = types.SimpleNamespace(pad_token_id=0, eos_token_id=1, bos_token_id=1)
+
+    for bad_ckpt in (pickle_ckpt, zip_pickle_ckpt):
+        with pytest.raises(ValueError):
+            checkpoints.load_payload(str(bad_ckpt), map_location="cpu")
+
+        with pytest.raises(ValueError):
+            export.export_checkpoint(str(bad_ckpt), str(tmp_path / "exported"), save_tokenizer=False)
+
+        with pytest.raises(ValueError):
+            train.load_model_checkpoint(str(bad_ckpt), model, torch.device("cpu"))
+
+        with pytest.raises(ValueError):
+            train.load_checkpoint(str(bad_ckpt), model, muon, adam, torch.device("cpu"))
+
+        with pytest.raises(ValueError):
+            sft.train_sft(cfg, dummy_tok, device=torch.device("cpu"), checkpoint=str(bad_ckpt))
+
+        with pytest.raises(ValueError):
+            grpo.train_grpo(cfg, dummy_tok, device=torch.device("cpu"), checkpoint=str(bad_ckpt))
+
+        with pytest.raises(ValueError):
+            polish.train_polish(cfg, dummy_tok, device=torch.device("cpu"), checkpoint=str(bad_ckpt))
+
+        with pytest.raises(ValueError):
+            grpo_r2.train_grpo_r2(cfg, dummy_tok, device=torch.device("cpu"), checkpoint=str(bad_ckpt))
+
+
+def test_malicious_pickle_side_effect_never_executes(tmp_path: pathlib.Path) -> None:
+    _ensure_datasets_importable()
+    import export
+    import train
+
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+
     marker_payload = tmp_path / "pwned_load_payload"
     ckpt_payload = tmp_path / "malicious_payload.pt"
-    torch.save({"model": _MaliciousPayload(str(marker_payload))}, ckpt_payload)
-
-    with pytest.raises((pickle.UnpicklingError, RuntimeError, ValueError)):
+    torch.save({"model": _MaliciousSideEffectPayload(str(marker_payload))}, ckpt_payload)
+    with pytest.raises(checkpoints.CheckpointFormatError):
         checkpoints.load_payload(str(ckpt_payload), map_location="cpu")
     assert not marker_payload.exists(), "load_payload executed malicious __reduce__ gadget!"
 
-    train = _import_train()
     marker_train = tmp_path / "pwned_train_loader"
     ckpt_train = tmp_path / "malicious_train.pt"
-    torch.save({"model": _MaliciousPayload(str(marker_train))}, ckpt_train)
-
-    dummy_model = _TinyDummyModel()
-    with pytest.raises((pickle.UnpicklingError, RuntimeError, ValueError)):
-        train.load_model_checkpoint(str(ckpt_train), dummy_model, torch.device("cpu"))
+    torch.save({"model": _MaliciousSideEffectPayload(str(marker_train))}, ckpt_train)
+    with pytest.raises(checkpoints.CheckpointFormatError):
+        train.load_model_checkpoint(str(ckpt_train), model, torch.device("cpu"))
     assert not marker_train.exists(), "train.load_model_checkpoint executed malicious __reduce__ gadget!"
 
     marker_export = tmp_path / "pwned_export"
     ckpt_export = tmp_path / "malicious_export.pt"
-    torch.save({"model": _MaliciousPayload(str(marker_export))}, ckpt_export)
-
-    with pytest.raises((pickle.UnpicklingError, RuntimeError, ValueError)):
+    torch.save({"model": _MaliciousSideEffectPayload(str(marker_export))}, ckpt_export)
+    with pytest.raises(checkpoints.CheckpointFormatError):
         export.export_checkpoint(str(ckpt_export), str(tmp_path / "out_malicious"), save_tokenizer=False)
     assert not marker_export.exists(), "export.export_checkpoint executed malicious __reduce__ gadget!"
 
 
-def test_export_checkpoint_fails_closed_without_safetensors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    model = _TinyDummyModel()
-    cfg = Config(vocab_size=16, d_model=8, n_layers=1, n_heads=2, n_kv_heads=1, d_ff=16, max_seq_len=32)
-    ckpt_path = tmp_path / "clean.pt"
-    checkpoints.save_payload(str(ckpt_path), checkpoints.build_payload(cfg, "pretrain", 1, model))
+def test_train_checkpoint_and_export_roundtrip_cpu(tmp_path: pathlib.Path) -> None:
+    _ensure_datasets_importable()
+    import export
+    import train
 
-    out_dir = tmp_path / "exported_no_safetensors"
-    monkeypatch.setitem(sys.modules, "safetensors", None)
-    monkeypatch.setitem(sys.modules, "safetensors.torch", None)
+    cfg = _tiny_cfg()
+    model = Model(cfg)
+    muon, adam = train.build_optimizers(model, cfg)
 
-    with pytest.raises(RuntimeError, match="safetensors"):
-        export.export_checkpoint(str(ckpt_path), str(out_dir), save_tokenizer=False)
+    x = torch.randint(0, cfg.vocab_size, (2, 8))
+    logits = model(x)
+    logits.float().pow(2).mean().backward()
+    muon.step()
+    adam.step()
 
-    assert not (out_dir / "pytorch_model.bin").exists(), "Insecure pytorch_model.bin fallback file was written!"
-
-
-def test_export_checkpoint_writes_safetensors(tmp_path: Path) -> None:
-    pytest.importorskip("safetensors.torch")
-    model = _TinyDummyModel()
-    cfg = Config(vocab_size=16, d_model=8, n_layers=1, n_heads=2, n_kv_heads=1, d_ff=16, max_seq_len=32)
-    ckpt_path = tmp_path / "clean.pt"
-    checkpoints.save_payload(str(ckpt_path), checkpoints.build_payload(cfg, "pretrain", 1, model))
-
-    out_dir = tmp_path / "exported_ok"
-    export.export_checkpoint(str(ckpt_path), str(out_dir), save_tokenizer=False)
-
-    assert (out_dir / "model.safetensors").exists()
-    assert not (out_dir / "pytorch_model.bin").exists()
-
-
-def _is_torch_attr_call(node: ast.Call, attr_name: str) -> bool:
-    func = node.func
-    return (
-        isinstance(func, ast.Attribute)
-        and func.attr == attr_name
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "torch"
+    ckpt_dir = tmp_path / "pretrain" / "latest"
+    train.save_checkpoint(
+        str(ckpt_dir),
+        step=3,
+        tokens_seen=96,
+        model=model,
+        muon=muon,
+        adam=adam,
+        cfg=cfg,
+        complete=True,
+        metrics={"loss": 2.5},
     )
 
+    resumed_model = Model(cfg)
+    resumed_muon, resumed_adam = train.build_optimizers(resumed_model, cfg)
+    step, tokens_seen = train.load_checkpoint(str(ckpt_dir), resumed_model, resumed_muon, resumed_adam, torch.device("cpu"))
+    assert step == 3
+    assert tokens_seen == 96
+    for key, orig_tensor in model.state_dict().items():
+        assert torch.equal(resumed_model.state_dict()[key], orig_tensor)
 
-def test_no_weights_only_false_in_repo_ast() -> None:
+    export_dir = tmp_path / "hf_export"
+    export.export_checkpoint(str(ckpt_dir), str(export_dir), save_tokenizer=False)
+    assert (export_dir / "model.safetensors").is_file()
+    assert not (export_dir / "pytorch_model.bin").exists()
+    hf_weights = safetensors_load_file(str(export_dir / "model.safetensors"), device="cpu")
+    assert "inner.tok_emb.weight" in hf_weights
+    assert torch.equal(hf_weights["inner.tok_emb.weight"], model.tok_emb.weight.detach().cpu())
+
+
+def test_no_torch_load_or_save_in_runtime_modules() -> None:
     py_files = sorted(
         p for p in REPO_ROOT.rglob("*.py")
         if "tests" not in p.relative_to(REPO_ROOT).parts
@@ -183,45 +324,21 @@ def test_no_weights_only_false_in_repo_ast() -> None:
     )
     assert py_files, "Expected Python source files in repository"
 
-    violations: list[str] = []
-    checkpoints_torch_load_calls = 0
-
+    forbidden_calls: list[str] = []
     for py_file in py_files:
         rel = py_file.relative_to(REPO_ROOT).as_posix()
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
-
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 for kw in node.keywords:
                     if kw.arg == "weights_only" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                        violations.append(f"{rel}:{node.lineno}: forbidden weights_only=False")
-
-                if _is_torch_attr_call(node, "load"):
-                    if rel != "checkpoints.py":
-                        violations.append(
-                            f"{rel}:{node.lineno}: direct torch.load() forbidden outside checkpoints.py"
-                        )
-                    else:
-                        checkpoints_torch_load_calls += 1
-                        has_weights_only_true = any(
-                            kw.arg == "weights_only"
-                            and isinstance(kw.value, ast.Constant)
-                            and kw.value.value is True
-                            for kw in node.keywords
-                        )
-                        if not has_weights_only_true:
-                            violations.append(
-                                f"{rel}:{node.lineno}: checkpoints.py torch.load() must pass weights_only=True"
-                            )
-
-                if rel == "export.py" and _is_torch_attr_call(node, "save"):
-                    violations.append(f"{rel}:{node.lineno}: insecure torch.save() fallback forbidden in export.py")
-
-            if rel == "export.py" and isinstance(node, ast.Constant) and node.value == "pytorch_model.bin":
-                violations.append(f"{rel}:{node.lineno}: pytorch_model.bin fallback forbidden in export.py")
-
-    assert checkpoints_torch_load_calls == 1, (
-        f"Expected exactly 1 canonical torch.load(..., weights_only=True) in checkpoints.py, "
-        f"found {checkpoints_torch_load_calls}"
-    )
-    assert not violations, "Checkpoint security AST violations found:\n" + "\n".join(violations)
+                        forbidden_calls.append(f"{rel}:{node.lineno}: weights_only=False")
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr in {"load", "save"}
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "torch"
+            ):
+                forbidden_calls.append(f"{rel}:{node.lineno}: torch.{node.attr}")
+    assert forbidden_calls == [], f"Forbidden pickle checkpoint calls found: {forbidden_calls}"

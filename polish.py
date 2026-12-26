@@ -632,7 +632,7 @@ def run_polish(
 ) -> str:
     cfg = Config()
     if out_dir is not None:
-        cfg.polish_output = os.path.join(out_dir, "latest.pt")
+        cfg.polish_output = os.path.join(out_dir, "latest")
     if steps is not None:
         cfg.polish_steps = steps
     if lr is not None:

@@ -1,6 +1,7 @@
 import json
 import os
 import torch
+from safetensors.torch import save_file
 from checkpoints import FORMAT, TOKENIZER_NAME, load_payload, stage_complete, stage_paths
 from config import Config
 
@@ -181,7 +182,7 @@ def to_hf_state_dict(state: dict[str, torch.Tensor], tie_embeddings: bool = True
 
 def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: bool = True) -> None:
     defaults = vars(Config())
-    payload = load_payload(checkpoint_path, map_location="cpu")
+    payload = load_payload(checkpoint_path, map_location="cpu", include_optimizer=False)
     if isinstance(payload, dict) and "model" in payload:
         state = payload["model"]
         cfg = payload.get("config") or payload.get("cfg") or {}
@@ -201,13 +202,10 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
     os.makedirs(output_dir, exist_ok=True)
     hf_state = to_hf_state_dict(state, tie_embeddings=tie_emb)
     safe_path = os.path.join(output_dir, "model.safetensors")
-    try:
-        from safetensors.torch import save_file
-    except ImportError as exc:
-        raise RuntimeError(
-            "safetensors is required for safe checkpoint export; refusing insecure pickle fallback"
-        ) from exc
+    bin_path = os.path.join(output_dir, "pytorch_model.bin")
     save_file(hf_state, safe_path)
+    if os.path.exists(bin_path):
+        os.remove(bin_path)
     here = os.path.dirname(os.path.abspath(__file__))
     model_src_path = os.path.join(here, "model.py")
     if not os.path.exists(model_src_path):

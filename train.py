@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from config import Config
-from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_paths
+from checkpoints import build_payload, load_model_state, load_payload, read_status, save_payload, save_status, stage_paths
 from data import build_eval_loader, build_loader, dropped_sources
 from model import Model, build_flex_masks
 
@@ -356,8 +356,7 @@ def save_checkpoint(path: str, step: int, tokens_seen: int, model: Model, muon: 
 
 
 def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None:
-    payload = load_payload(path, map_location=device)
-    state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
+    state = load_model_state(path, map_location=device)
     clean = _strip_compile_prefix(state)
     if model.mtp is None:
         clean = {k: v for k, v in clean.items() if not k.startswith("mtp.")}
