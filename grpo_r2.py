@@ -7,7 +7,7 @@ import shutil
 import time
 import torch
 
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
+from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_handoff_path, stage_paths
 from config import Config
 from export import _strip_compile_prefix
 from grpo import (
@@ -112,7 +112,7 @@ def train_grpo_r2(
     latest_metric = status.get("latest_metric") if isinstance(status.get("latest_metric"), (int, float)) else None
     metric_name = status.get("metric_name")
 
-    payload = torch.load(load_path, map_location=device, weights_only=False) if load_path and os.path.exists(load_path) else None
+    payload = load_payload(load_path, map_location=device) if load_path and os.path.exists(load_path) else None
     if payload is not None:
         state = _strip_compile_prefix(payload["model"] if isinstance(payload, dict) and "model" in payload else payload)
         ckpt_cfg = payload.get("config") if isinstance(payload, dict) else None

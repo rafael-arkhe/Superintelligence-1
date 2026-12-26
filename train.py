@@ -9,7 +9,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.nn.parallel import DistributedDataParallel as DDP
 from config import Config
-from checkpoints import build_payload, read_status, save_payload, save_status, stage_paths
+from checkpoints import build_payload, load_payload, read_status, save_payload, save_status, stage_paths
 from data import build_eval_loader, build_loader, dropped_sources
 from model import Model, build_flex_masks
 
@@ -356,7 +356,7 @@ def save_checkpoint(path: str, step: int, tokens_seen: int, model: Model, muon: 
 
 
 def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None:
-    payload = torch.load(path, map_location=device, weights_only=False)
+    payload = load_payload(path, map_location=device)
     state = payload["model"] if isinstance(payload, dict) and "model" in payload else payload
     clean = _strip_compile_prefix(state)
     if model.mtp is None:
@@ -367,7 +367,7 @@ def load_model_checkpoint(path: str, model: Model, device: torch.device) -> None
 
 
 def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, device: torch.device) -> tuple[int, int]:
-    payload = torch.load(path, map_location=device, weights_only=False)
+    payload = load_payload(path, map_location=device)
     model.load_state_dict(_strip_compile_prefix(payload["model"]))
     if getattr(model.cfg, "tie_embeddings", True):
         model.lm_head.weight = model.tok_emb.weight
