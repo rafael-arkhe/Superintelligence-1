@@ -58,7 +58,7 @@ class Config:
     data_dir: str = "data"
     ckpt_dir: str = "checkpoints"
     export_dir: str = "exports"
-    pretrain_output: str = "checkpoints/pretrain/latest.pt"
+    pretrain_output: str = "checkpoints/pretrain/latest"
     resume_path: str | None = None
 
     sft_steps: int = 2500
@@ -83,7 +83,7 @@ class Config:
     sft_sciq_weight: float = 0.08
     sft_arc_weight: float = 0.02
     sft_chat_weight: float = 0.15
-    sft_output: str = "checkpoints/sft/latest.pt"
+    sft_output: str = "checkpoints/sft/latest"
 
     grpo_steps: int = 500
     grpo_prompts_per_step: int = 4
@@ -113,7 +113,7 @@ class Config:
     grpo_openmath_weight: float = 0.0
     grpo_arc_weight: float = 0.0
     grpo_save_interval: int = 100
-    grpo_output: str = "checkpoints/grpo/latest.pt"
+    grpo_output: str = "checkpoints/grpo/latest"
 
     polish_steps: int = 600
     polish_lr: float = 1.8e-5
@@ -124,7 +124,7 @@ class Config:
     polish_grad_accum_steps: int = 4
     polish_max_seq_len: int = 1792
     polish_save_interval: int = 300
-    polish_output: str = "checkpoints/polish/latest.pt"
+    polish_output: str = "checkpoints/polish/latest"
 
     grpo_r2_steps: int = 300
     grpo_r2_lr: float = 8e-6
@@ -134,6 +134,6 @@ class Config:
     grpo_r2_eval_interval: int = 50
     grpo_r2_eval_samples: int = 64
     grpo_r2_save_interval: int = 50
-    grpo_r2_output: str = "checkpoints/grpo_r2/latest.pt"
+    grpo_r2_output: str = "checkpoints/grpo_r2/latest"
 
     seed: int = 1337
